@@ -99,7 +99,7 @@ shopping-cart-api/
 ### 1️⃣ Clone the repository
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/puji4ml/shopping-cart-api.git
 cd shopping-cart-api
 ```
 
