@@ -2,9 +2,12 @@ package com.trackunit.shoppingcart.entity;
 
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 import org.hibernate.annotations.CreationTimestamp;
@@ -26,12 +29,16 @@ public class CartItem {
     @Column(nullable = false, updatable = false)
     private Long cartId;
 
-    @Column(nullable = false, updatable = false)
-    private Long productId;
+    // Linked entity: every cart read needs the product's name and brand.
+    // LAZY so it is only loaded when needed; the list query fetches it in the same SQL join.
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "product_id", nullable = false, updatable = false)
+    private Product product;
 
     @Column(nullable = false)
     private int quantity;
 
+    // Copy of the product price. Kept in sync by ProductService when the product price changes.
     @Column(nullable = false, precision = 10, scale = 2)
     private BigDecimal unitPrice;
 
@@ -51,11 +58,11 @@ public class CartItem {
         // required by JPA
     }
 
-    public CartItem(Long cartId, Long productId, int quantity, BigDecimal unitPrice) {
+    public CartItem(Long cartId, Product product, int quantity) {
         this.cartId = cartId;
-        this.productId = productId;
+        this.product = product;
         this.quantity = quantity;
-        setUnitPrice(unitPrice);
+        this.unitPrice = product.getPrice();
     }
 
     public Long getId() {
@@ -66,8 +73,12 @@ public class CartItem {
         return cartId;
     }
 
+    public Product getProduct() {
+        return product;
+    }
+
     public Long getProductId() {
-        return productId;
+        return product.getId();
     }
 
     public int getQuantity() {
@@ -82,10 +93,12 @@ public class CartItem {
         return unitPrice;
     }
 
-    // Always store 2 decimals so 100 and 100.00 look the same everywhere.
-    // Validation allows at most 2 decimals, so setScale(2) never has to round.
     public void setUnitPrice(BigDecimal unitPrice) {
-        this.unitPrice = unitPrice.setScale(2);
+        this.unitPrice = unitPrice;
+    }
+
+    public BigDecimal getLineTotal() {
+        return unitPrice.multiply(BigDecimal.valueOf(quantity));
     }
 
     public LocalDateTime getCreatedAt() {

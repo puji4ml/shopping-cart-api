@@ -6,15 +6,16 @@ import com.trackunit.shoppingcart.dto.CartItemsResponse;
 import com.trackunit.shoppingcart.dto.UpdateItemRequest;
 import com.trackunit.shoppingcart.entity.Cart;
 import com.trackunit.shoppingcart.entity.CartItem;
+import com.trackunit.shoppingcart.entity.Product;
 import com.trackunit.shoppingcart.event.CartCreatedEvent;
 import com.trackunit.shoppingcart.event.ItemAddedEvent;
-import com.trackunit.shoppingcart.event.ItemPriceChangedEvent;
 import com.trackunit.shoppingcart.event.ItemQuantityUpdatedEvent;
 import com.trackunit.shoppingcart.event.ItemRemovedEvent;
 import com.trackunit.shoppingcart.exception.NotFoundException;
 import com.trackunit.shoppingcart.exception.QuantityLimitExceededException;
 import com.trackunit.shoppingcart.repository.CartItemRepository;
 import com.trackunit.shoppingcart.repository.CartRepository;
+import com.trackunit.shoppingcart.repository.ProductRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.ApplicationEventPublisher;
@@ -32,12 +33,14 @@ public class CartService {
 
     private final CartRepository cartRepository;
     private final CartItemRepository cartItemRepository;
+    private final ProductRepository productRepository;
     private final ApplicationEventPublisher events;
 
     public CartService(CartRepository cartRepository, CartItemRepository cartItemRepository,
-                       ApplicationEventPublisher events) {
+                       ProductRepository productRepository, ApplicationEventPublisher events) {
         this.cartRepository = cartRepository;
         this.cartItemRepository = cartItemRepository;
+        this.productRepository = productRepository;
         this.events = events;
     }
 
@@ -55,12 +58,12 @@ public class CartService {
         log.info("getItems started (cart={})", cartId);
         requireCart(cartId);
 
-        List<CartItemResponse> items = cartItemRepository.findByCartIdOrderByIdAsc(cartId).stream()
+        List<CartItemResponse> items = cartItemRepository.findByCartIdWithProduct(cartId).stream()
                 .map(CartItemResponse::from)
                 .toList();
         int totalItems = items.stream().mapToInt(CartItemResponse::quantity).sum();
         BigDecimal totalPrice = items.stream()
-                .map(i -> i.unitPrice().multiply(BigDecimal.valueOf(i.quantity())))
+                .map(CartItemResponse::lineTotal)
                 .reduce(BigDecimal.ZERO, BigDecimal::add);
 
         log.info("getItems done (cart={}, lines={}, totalItems={}, totalPrice={})",
@@ -72,70 +75,55 @@ public class CartService {
     public record AddItemResult(CartItem item, boolean created) {
     }
 
-    // New product: creates the item. Existing product: increases quantity, keeps the stored price.
+    // New product: creates the item at the product's current price. Existing product: increases quantity.
     @Transactional
     public AddItemResult addItem(Long cartId, AddItemRequest request) {
-        log.info("addItem started (cart={}, product={}, qty={}, price={})",
-                cartId, request.productId(), request.quantity(), request.unitPrice());
+        log.info("addItem started (cart={}, product={}, qty={})", cartId, request.productId(), request.quantity());
         Cart cart = requireCart(cartId);
+        Product product = productRepository.findById(request.productId())
+                .orElseThrow(() -> new NotFoundException("Product %d not found".formatted(request.productId())));
 
-        CartItem item = cartItemRepository.findByCartIdAndProductId(cartId, request.productId()).orElse(null);
+        CartItem item = cartItemRepository.findByCartIdAndProduct_Id(cartId, product.getId()).orElse(null);
         boolean created = item == null;
         if (created) {
-            log.debug("product {} not in cart {}, creating new item", request.productId(), cartId);
-            item = cartItemRepository.save(
-                    new CartItem(cartId, request.productId(), request.quantity(), request.unitPrice()));
-            events.publishEvent(ItemAddedEvent.of(cartId, item.getProductId(), item.getQuantity(), item.getUnitPrice()));
+            checkQuantity(product, request.quantity());
+            log.debug("product {} not in cart {}, creating new item at price {}", product.getId(), cartId, product.getPrice());
+            item = cartItemRepository.save(new CartItem(cartId, product, request.quantity()));
+            events.publishEvent(ItemAddedEvent.of(cartId, product.getId(), item.getQuantity(), item.getUnitPrice()));
         } else {
             int newQuantity = item.getQuantity() + request.quantity();
-            if (newQuantity > MAX_QUANTITY) {
-                throw new QuantityLimitExceededException("Product %d already has quantity %d in cart %d; adding %d exceeds the maximum of %d"
-                        .formatted(request.productId(), item.getQuantity(), cartId, request.quantity(), MAX_QUANTITY));
-            }
-            log.debug("product {} already in cart {}, quantity {} -> {} (stored price kept)",
-                    request.productId(), cartId, item.getQuantity(), newQuantity);
+            checkQuantity(product, newQuantity);
+            log.debug("product {} already in cart {}, quantity {} -> {}",
+                    product.getId(), cartId, item.getQuantity(), newQuantity);
             item.setQuantity(newQuantity);
-            events.publishEvent(ItemQuantityUpdatedEvent.of(cartId, item.getProductId(), newQuantity, request.quantity()));
+            events.publishEvent(ItemQuantityUpdatedEvent.of(cartId, product.getId(), newQuantity, request.quantity()));
         }
 
         cart.touch();
         log.info("addItem done (cart={}, product={}, qty={}, created={})",
-                cartId, item.getProductId(), item.getQuantity(), created);
+                cartId, product.getId(), item.getQuantity(), created);
         return new AddItemResult(item, created);
     }
 
-    // PATCH: changes only the fields sent. Each real change publishes its own event.
+    // PATCH: sets the quantity. Prices are not editable here; they follow the product.
     @Transactional
     public CartItem updateItem(Long cartId, Long productId, UpdateItemRequest request) {
-        log.info("updateItem started (cart={}, product={}, qty={}, price={})",
-                cartId, productId, request.quantity(), request.unitPrice());
+        log.info("updateItem started (cart={}, product={}, qty={})", cartId, productId, request.quantity());
         Cart cart = requireCart(cartId);
         CartItem item = requireItem(cartId, productId, " Add it first.");
-        boolean changed = false;
 
-        if (request.quantity() != null && request.quantity() != item.getQuantity()) {
-            int oldQuantity = item.getQuantity();
+        int oldQuantity = item.getQuantity();
+        if (request.quantity() == oldQuantity) {
+            log.debug("quantity already {}, nothing changed", oldQuantity);
+        } else {
+            checkQuantity(item.getProduct(), request.quantity());
             log.debug("quantity {} -> {}", oldQuantity, request.quantity());
             item.setQuantity(request.quantity());
             events.publishEvent(ItemQuantityUpdatedEvent.of(cartId, productId, request.quantity(),
                     request.quantity() - oldQuantity));
-            changed = true;
-        }
-        // compareTo, not equals: 9.9 and 9.90 are the same price.
-        if (request.unitPrice() != null && request.unitPrice().compareTo(item.getUnitPrice()) != 0) {
-            BigDecimal oldPrice = item.getUnitPrice();
-            log.debug("price {} -> {}", oldPrice, request.unitPrice());
-            item.setUnitPrice(request.unitPrice());
-            events.publishEvent(ItemPriceChangedEvent.of(cartId, productId, oldPrice, request.unitPrice()));
-            changed = true;
-        }
-
-        if (changed) {
             cart.touch();
-        } else {
-            log.debug("values match the stored item, nothing changed");
         }
-        log.info("updateItem done (cart={}, product={}, changed={})", cartId, productId, changed);
+        log.info("updateItem done (cart={}, product={}, qty={})", cartId, productId, item.getQuantity());
         return item;
     }
 
@@ -151,6 +139,18 @@ public class CartService {
         log.info("removeItem done (cart={}, product={})", cartId, productId);
     }
 
+    // Quantity must stay within the per-item maximum and the product's stock. Nothing changes if it fails.
+    private void checkQuantity(Product product, int quantity) {
+        if (quantity > MAX_QUANTITY) {
+            throw new QuantityLimitExceededException("Quantity %d for product %d exceeds the maximum of %d"
+                    .formatted(quantity, product.getId(), MAX_QUANTITY));
+        }
+        if (quantity > product.getInventory()) {
+            throw new QuantityLimitExceededException("Only %d of product %d in stock, requested %d"
+                    .formatted(product.getInventory(), product.getId(), quantity));
+        }
+    }
+
     private Cart requireCart(Long cartId) {
         return cartRepository.findById(cartId)
                 .orElseThrow(() -> new NotFoundException("Cart %d not found".formatted(cartId)));
@@ -158,7 +158,7 @@ public class CartService {
 
     // hint is appended to the 404 message, e.g. " Add it first." for PATCH.
     private CartItem requireItem(Long cartId, Long productId, String hint) {
-        return cartItemRepository.findByCartIdAndProductId(cartId, productId)
+        return cartItemRepository.findByCartIdAndProduct_Id(cartId, productId)
                 .orElseThrow(() -> new NotFoundException(
                         "Product %d is not in cart %d.%s".formatted(productId, cartId, hint)));
     }
